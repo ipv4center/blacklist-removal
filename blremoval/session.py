@@ -11,6 +11,7 @@ MANUAL CAPTCHA EXPERIENCE
 from __future__ import annotations
 
 import json
+import random
 import time
 
 from .browser import (CDP, Chrome, FILL_FORM_JS, RECAPTCHA_CHECKBOX_OFFSET,
@@ -97,11 +98,18 @@ class BrowserSession:
         the token.
         """
         cdp = self.cdp
+        alive = self.chrome.alive if self.chrome else None
         state = recaptcha_state(cdp)
         if not state["has_widget"]:
             return None, "no reCAPTCHA widget"
         if state["token_len"] > 30:
             return state, None
+
+        # Human warm-up: a page opened and clicked within ~2s is the single
+        # cheapest signal Google uses to serve an image challenge. Read the
+        # page (scroll a little), wait a random 2-5s BEFORE the first click.
+        self._human_warmup(cdp)
+        state = recaptcha_state(cdp)   # re-measure: scrolling moved the widget
 
         for attempt in (1, 2):
             rect = state["rect"]
@@ -113,25 +121,37 @@ class BrowserSession:
             x, y = rect["x"] + dx, rect["y"] + dy
             self.log(f"    clicking captcha ({x},{y}) attempt {attempt}")
             cdp.human_click(x, y)
-            got = wait_recaptcha_token(cdp, auto_timeout)
+            got = wait_recaptcha_token(cdp, auto_timeout, alive=alive)
             if got:
                 return got, None
             state = recaptcha_state(cdp)
             if attempt == 1:
                 self.log("    no token yet, retrying...")
-                time.sleep(1.2)
+                time.sleep(random.uniform(1.0, 2.0))
 
         if not allow_manual:
             return None, "captcha not passed automatically (--no-ask)"
 
         self._ask_manual(state)
-        got = wait_recaptcha_token(cdp, manual_timeout)
+        # BrowserGone (if Chrome dies now) intentionally propagates: the
+        # runner restarts the browser and retries this IP once.
+        got = wait_recaptcha_token(cdp, manual_timeout, alive=alive)
         if not got:
             return None, f"no token produced within {int(manual_timeout)}s"
-        if self.chrome:
-            self.chrome.raise_window()
         self.log("    captcha solved, continuing...")
         return got, None
+
+    @staticmethod
+    def _human_warmup(cdp) -> None:
+        """Random dwell + small scrolls before touching the checkbox."""
+        try:
+            for _ in range(random.randint(2, 4)):
+                cdp.evaljs(f"window.scrollBy(0, {random.randint(60, 220)})")
+                time.sleep(random.uniform(0.25, 0.6))
+            cdp.evaljs("window.scrollTo(0, 0)")
+        except Exception:
+            pass
+        time.sleep(random.uniform(2.0, 5.0))
 
     def _ask_manual(self, state: dict) -> None:
         bar = "=" * 70
@@ -143,6 +163,12 @@ class BrowserSession:
             self.log("  Checkbox was clicked but Google produced no token.")
         self.log("  Chrome window comes to the front -> solve the captcha.")
         self.log("  The moment it is solved it continues automatically (no ENTER).")
-        self.log(bar, )
+        self.log(bar)
+        # CDP half first (un-minimize/focus OUR window, never the user's
+        # personal Chrome), then the macOS process-level raise.
+        try:
+            self.cdp.bring_to_front()
+        except Exception:
+            pass
         if self.chrome:
             self.chrome.raise_window()

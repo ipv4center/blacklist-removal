@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from .browser import BrowserGone
 from .config import LOG_DIR, ProxyPool, ensure_dirs
 from .net import verify_exit
 from .providers import Provider, Result, Task
@@ -145,19 +146,44 @@ def run(provider: Provider, ips: list[str], pool: ProxyPool,
             session = None
             try:
                 if provider.requires_browser:
-                    session = BrowserSession(
-                        proxy, chrome_bin=opts.chrome_bin,
-                        dry_run=opts.dry_run).__enter__()
+                    try:
+                        session = BrowserSession(
+                            proxy, chrome_bin=opts.chrome_bin,
+                            dry_run=opts.dry_run).__enter__()
+                    except Exception as exc:
+                        # one dead browser must not kill the whole run
+                        print(f"  browser failed to start: {exc}")
+                        report.skipped.append((ip, f"browser start: {exc}"))
+                        logger.write(provider.name, Task(ip), "browser",
+                                     f"start failed: {exc}"[:120],
+                                     proxy.username)
+                        continue
                 for k, task in enumerate(tasks):
                     print(f"  - {task}")
-                    try:
-                        if provider.requires_browser:
-                            res = provider.delist_browser(task, proxy, session)
-                        else:
-                            res = provider.delist_http(task, proxy)
-                    except Exception as exc:
-                        res = Result(task, False, "exception",
-                                     f"{type(exc).__name__}: {exc}"[:150])
+                    for attempt in range(2):
+                        try:
+                            if provider.requires_browser:
+                                res = provider.delist_browser(task, proxy, session)
+                            else:
+                                res = provider.delist_http(task, proxy)
+                        except BrowserGone as exc:
+                            # Chrome died mid-captcha. Restart the browser and
+                            # retry this IP ONCE; a second death is a failure.
+                            if attempt == 0 and provider.requires_browser:
+                                print("  browser died -> restarting, retrying IP")
+                                logger.write(provider.name, task, "browser",
+                                             "restarted", proxy.username)
+                                session.__exit__(None, None, None)
+                                session = BrowserSession(
+                                    proxy, chrome_bin=opts.chrome_bin,
+                                    dry_run=opts.dry_run).__enter__()
+                                continue
+                            res = Result(task, False, "browser-gone",
+                                         str(exc)[:150])
+                        except Exception as exc:
+                            res = Result(task, False, "exception",
+                                         f"{type(exc).__name__}: {exc}"[:150])
+                        break
                     print(f"    -> {res.step}: {res.detail}")
                     (report.ok if res.ok else report.failed).append(res)
                     logger.write(provider.name, task, res.step, res.detail,
@@ -174,6 +200,13 @@ def run(provider: Provider, ips: list[str], pool: ProxyPool,
         print("\n\nSTOPPED BY USER (Ctrl-C). Log saved.")
     finally:
         logger.close()
+
+    # keep the warm-profile cache bounded (each profile is ~100-200 MB)
+    if provider.requires_browser:
+        from .browser import _prune_profiles, profile_dir
+        root = profile_dir()
+        if root:
+            _prune_profiles(root)
 
     print(f"\nLog: {logger.path}")
     report.print_summary(provider.name)

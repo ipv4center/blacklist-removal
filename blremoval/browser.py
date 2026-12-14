@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import subprocess
 import tempfile
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import websocket
 
@@ -120,6 +122,26 @@ class CDP:
             time.sleep(0.4)
         time.sleep(0.6)
 
+    def bring_to_front(self) -> None:
+        """Un-minimizes the window (CDP) and focuses the tab.
+
+        This is the reliable half of "show the window": it works through the
+        automation Chrome's own debug port, so it can never grab the user's
+        personal Chrome. macOS frontmost is handled by Chrome.raise_window.
+        """
+        try:
+            wid = self.cmd("Browser.getWindowForTarget").get("windowId")
+            if wid is not None:
+                self.cmd("Browser.setWindowBounds", {
+                    "windowId": wid,
+                    "bounds": {"windowState": "normal"}})
+        except Exception:
+            pass
+        try:
+            self.cmd("Page.bringToFront")
+        except Exception:
+            pass
+
     def mouse_move(self, x: int, y: int) -> None:
         self.cmd("Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": x, "y": y, "buttons": 0})
@@ -132,12 +154,31 @@ class CDP:
                 "buttons": 1 if mtype == "mousePressed" else 0})
 
     def human_click(self, x: int, y: int) -> None:
-        """Approach movement + click, to avoid tripping the reCAPTCHA score."""
-        for dx, dy in ((-40, -25), (-18, -10), (0, 0)):
-            self.mouse_move(x + dx, y + dy)
-            time.sleep(0.06)
-        self.click(x, y)
-        time.sleep(0.08)
+        """Bezier-curve approach + click, to avoid tripping the reCAPTCHA score.
+
+        A straight 3-point jump looks like a bot to Google's risk model. The
+        pointer is moved along a random cubic Bezier with per-step jitter and
+        an ease-in/out timing curve, then a short dwell before the click.
+        """
+        x0, y0 = x - random.randint(35, 60), y - random.randint(25, 45)
+        # two random control points -> the curve bends differently every time
+        c1x, c1y = x0 + random.randint(-25, 25), y0 + random.randint(-15, 25)
+        c2x, c2y = x + random.randint(-25, 25), y - random.randint(5, 30)
+        steps = random.randint(14, 22)
+        for i in range(1, steps + 1):
+            t = i / steps
+            e = t * t * (3 - 2 * t)               # smoothstep: slow-fast-slow
+            mt = 1 - e
+            bx = (mt ** 3 * x0 + 3 * mt ** 2 * e * c1x
+                  + 3 * mt * e ** 2 * c2x + e ** 3 * x)
+            by = (mt ** 3 * y0 + 3 * mt ** 2 * e * c1y
+                  + 3 * mt * e ** 2 * c2y + e ** 3 * y)
+            self.mouse_move(int(bx) + random.randint(-1, 1),
+                            int(by) + random.randint(-1, 1))
+            time.sleep(random.uniform(0.012, 0.045))
+        time.sleep(random.uniform(0.10, 0.30))    # dwell on the target
+        self.click(x + random.randint(-1, 1), y + random.randint(-1, 1))
+        time.sleep(random.uniform(0.06, 0.12))
 
     def click_link(self, css_selector: str) -> bool:
         """Finds the first link with the given CSS selector and really clicks it.
@@ -175,8 +216,38 @@ class CDP:
         return False
 
 
+#: warm profiles are kept but capped: each is ~100-200 MB, a 500-IP pool
+#: would otherwise fill the disk. The oldest ones are pruned after each run.
+MAX_WARM_PROFILES = 30
+
+
+def _prune_profiles(root: str, keep: int = MAX_WARM_PROFILES) -> None:
+    import shutil
+    try:
+        entries = sorted(Path(root).iterdir(),
+                         key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for old in entries[keep:]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def profile_dir() -> str:
+    """Persistent Chrome profile root (one warm profile per exit IP).
+
+    A brand-new profile per request is a fingerprint red flag for Google's
+    risk model (no history, no cache, first-run everything). Reusing a warm
+    profile per IP measurably reduces visual challenges. Override with
+    BLREMOVAL_PROFILE_DIR; set it to "" to force throwaway profiles.
+    """
+    env = os.environ.get("BLREMOVAL_PROFILE_DIR")
+    if env is not None:
+        return env
+    return str(Path(tempfile.gettempdir()) / "blremoval-profiles")
+
+
 class Chrome:
-    """Chrome behind the bridge proxy, with CDP on and a fresh profile."""
+    """Chrome behind the bridge proxy, with CDP on and a warm profile."""
 
     def __init__(self, bridge: Bridge, debug_port: int,
                  user_data_dir: str | None = None,
@@ -184,7 +255,15 @@ class Chrome:
                  window_size: str = "1280,1000") -> None:
         self.bridge = bridge
         self.debug_port = debug_port
-        self.dir = user_data_dir or tempfile.mkdtemp(prefix="blremoval_")
+        root = user_data_dir or profile_dir()
+        if root:
+            # stable per-IP profile: same exit IP -> same warm fingerprint
+            safe = bridge.proxy.exit_ip.replace(".", "_")
+            self.dir = str(Path(root) / safe)
+            self.temporary = False
+        else:
+            self.dir = tempfile.mkdtemp(prefix="blremoval_")
+            self.temporary = True
         self.chrome_bin = chrome_bin
         self.window_size = window_size
         self.proc = None
@@ -201,6 +280,12 @@ class Chrome:
             "--no-first-run", "--no-default-browser-check",
             "--disable-background-networking", "--disable-sync",
             "--disable-component-update", "--disable-features=Translate",
+            # hide the automation flag: navigator.webdriver -> undefined
+            "--disable-blink-features=AutomationControlled",
+            # keep the window alive if the user minimizes it while a captcha
+            # waits; without this Chrome throttles/blanks occluded windows
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
             f"--window-size={self.window_size}",
             url,
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -216,6 +301,10 @@ class Chrome:
                 time.sleep(0.5)
         return False
 
+    def alive(self) -> bool:
+        """Is the browser process still up? (cheap liveness probe)"""
+        return bool(self.proc) and self.proc.poll() is None
+
     def stop(self) -> None:
         if self.proc:
             self.proc.terminate()
@@ -226,18 +315,29 @@ class Chrome:
             self.proc = None
 
     def cleanup(self) -> None:
+        # warm profiles are KEPT on purpose (that is the point); only
+        # throwaway profiles (BLREMOVAL_PROFILE_DIR="") are removed.
+        if not self.temporary:
+            return
         import shutil
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def raise_window(self) -> None:
-        """Brings the window to the front (if the user will solve a captcha)."""
-        if not sys_platform_is_mac():
+        """Brings THIS automation window to the front.
+
+        Two halves: CDP un-minimizes/focuses our own window (always correct,
+        can never touch the user's personal Chrome), then macOS "frontmost"
+        targets the process id we launched — NOT "first process named
+        Google Chrome", which used to raise the user's own browser instead.
+        """
+        if not self.proc or not self.alive():
             return
-        subprocess.run(
-            ["osascript", "-e",
-             'tell application "System Events" to set frontmost of '
-             '(first process whose name is "Google Chrome") to true'],
-            capture_output=True)
+        if sys_platform_is_mac():
+            subprocess.run(
+                ["osascript", "-e",
+                 'tell application "System Events" to set frontmost of '
+                 f'(first process whose unix id is {self.proc.pid}) to true'],
+                capture_output=True)
 
 
 def sys_platform_is_mac() -> bool:
@@ -299,15 +399,35 @@ def recaptcha_state(cdp: CDP) -> dict:
     return json.loads(cdp.evaljs(RECAPTCHA_STATE_JS))
 
 
-def wait_recaptcha_token(cdp: CDP, timeout: float) -> dict | None:
-    """Polls until a token is produced; returns None on timeout."""
+class BrowserGone(RuntimeError):
+    """The automation Chrome died while we were waiting for a token.
+
+    Raised instead of silently polling a corpse: the old behaviour waited out
+    the whole manual timeout (30 min) against a dead CDP socket, and the
+    "solve it by hand" window never appeared. The runner catches this,
+    restarts the browser and retries the IP once.
+    """
+
+
+def wait_recaptcha_token(cdp: CDP, timeout: float,
+                         alive=None) -> dict | None:
+    """Polls until a token is produced; returns None on timeout.
+
+    `alive` (optional callable) is checked on every consecutive poll error;
+    when it reports False, BrowserGone is raised immediately.
+    """
     end = time.time() + timeout
+    errors = 0
     while time.time() < end:
         try:
             state = recaptcha_state(cdp)
+            errors = 0
             if state["token_len"] > 30:
                 return state
         except Exception:
-            pass
+            errors += 1
+            # 3 straight failures = the socket/browser is gone, not a slow page
+            if errors >= 3 and alive is not None and not alive():
+                raise BrowserGone("automation Chrome died while waiting")
         time.sleep(0.7)
     return None
