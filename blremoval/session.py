@@ -63,7 +63,7 @@ class BrowserSession:
         """Writes a name -> value map into the form (React-compatible setter)."""
         res = self.cdp.evaljs(
             f"({FILL_FORM_JS})(function(n){{return {json.dumps(self.selector)}"
-            ".replace('{name}', n);}}, "
+            ".replaceAll('{name}', n);}, "
             f"{json.dumps(values)})")
         out = json.loads(res)
         if not out.get("ok"):

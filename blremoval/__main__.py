@@ -330,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("recheck", help="live DNS check after delist")
     p.add_argument("--ips", default=str(DEFAULT_IPS))
     p.add_argument("--provider", action="append", choices=list(providers.REGISTRY))
+    p.add_argument("--workers", type=int, default=20)
     p.add_argument("--watch", type=int, default=0, help="repeat every N seconds")
     p.add_argument("--out", default=None)
     p.set_defaults(func=cmd_recheck)
