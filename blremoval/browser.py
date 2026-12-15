@@ -280,8 +280,11 @@ class Chrome:
             "--no-first-run", "--no-default-browser-check",
             "--disable-background-networking", "--disable-sync",
             "--disable-component-update", "--disable-features=Translate",
-            # hide the automation flag: navigator.webdriver -> undefined
-            "--disable-blink-features=AutomationControlled",
+            # NOT: --disable-blink-features=AutomationControlled eklenmedi.
+            # Olcum: navigator.webdriver zaten False (cunki --enable-automation
+            # kullanimiyoruz, saf CDP baglaniyoruz); bayrak bir sey degistir-
+            # miyor ama Chrome'un sari "desteklenmeyen komut satiri isareti"
+            # uyarı cubugunu tetikliyor.
             # keep the window alive if the user minimizes it while a captcha
             # waits; without this Chrome throttles/blanks occluded windows
             "--disable-backgrounding-occluded-windows",

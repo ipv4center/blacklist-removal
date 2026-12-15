@@ -127,6 +127,16 @@ class DroneblProvider(Provider):
                 return Result(task, False, "submit", "button not found",
                               str(proxy))
             verdict = self._read_verdict(cdp)
+            if verdict == "unclear":
+                # DroneBL's success page wording changes over time. Instead
+                # of trusting the text, ask the lookup page what happened:
+                # pending / not active / clean all mean the request landed.
+                time.sleep(2)
+                state = self.check_state(ip, proxy)
+                if state in ("pending", "not active", "clean"):
+                    return Result(task, True, "submit",
+                                  f"accepted (state: {state})", str(proxy))
+                verdict = f"unclear (state: {state})"
             ok = verdict == "accepted"
             return Result(task, ok, "submit", verdict, str(proxy))
 
